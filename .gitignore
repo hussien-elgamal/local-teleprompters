@@ -1,0 +1,20 @@
+# Top-level ignores for the local-teleprompter project.
+# Per-subdir ignores live in agent/.gitignore, frontend/.gitignore, etc.
+
+.DS_Store
+
+# STT server: vendored Python venv + downloaded NeMo models can be huge.
+stt-server/.venv/
+stt-server/__pycache__/
+stt-server/*.pyc
+
+# LiveKit server: downloaded binary on Linux.
+livekit-server/bin/
+
+# Runtime logs from start.sh
+.livekit-server.log
+
+# Don't commit env files
+.env
+.env.*
+!.env.example
