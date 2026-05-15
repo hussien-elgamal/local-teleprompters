@@ -253,14 +253,15 @@ class StreamingASR:
     steps. The hypothesis text returned by the RNNT decoder is cumulative — we
     report the running cumulative text on every chunk.
 
-    Attributes set after each `feed()`:
-        last_chunk_silent: True if the last processed chunk's RMS was below
-            SILENCE_RMS — useful for silence-driven state resets.
+    State is held for the lifetime of the WebSocket connection. We do NOT reset
+    state on silence: the conformer's cache is fixed-size, and the RNNT
+    hypothesis only grows while there are actual non-silent tokens (so long
+    pauses are cheap). Resetting mid-utterance during normal breath pauses
+    corrupts the transcript ("things. that you can deploy" lowercase, missing
+    spaces, etc.) and is what broke teleprompter tracking in earlier versions.
+    Explicit `{"type": "reset"}` or `{"type": "flush"}` from the client still
+    works for callers that need it.
     """
-
-    # Energy below this RMS is treated as silence. Audio is float32 in [-1, 1];
-    # 1e-3 is roughly -60 dBFS — quieter than typical mic self-noise.
-    SILENCE_RMS = 1e-3
 
     def __init__(self, model):
         self.model = model
@@ -284,7 +285,6 @@ class StreamingASR:
         self.current_text = ""
         self.audio_buffer = np.zeros(0, dtype=np.float32)
         self._first_chunk = True
-        self.last_chunk_silent = True
         self._chunks_since_cache_clear = 0
 
     def feed(self, pcm_f32: np.ndarray) -> bool:
@@ -296,8 +296,6 @@ class StreamingASR:
         while len(self.audio_buffer) >= self.chunk_audio_samples:
             chunk = self.audio_buffer[: self.chunk_audio_samples]
             self.audio_buffer = self.audio_buffer[self.chunk_audio_samples :]
-            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
-            self.last_chunk_silent = rms < self.SILENCE_RMS
             new_text = self._process_chunk(chunk)
             if new_text != self.current_text:
                 self.current_text = new_text
@@ -365,16 +363,12 @@ class StreamingASR:
             return self.current_text
 
 
-# Cap on chunks of incoming audio queued for the worker. If the worker can't
-# keep up (slow MPS / CPU), oldest queued audio is dropped so we don't spiral
-# into unbounded buffer growth and miss WebSocket pings.
-_AUDIO_QUEUE_MAX = 64
-
-# After this many *consecutive* silent chunks the streamer auto-flushes and
-# resets, emitting a final so the cumulative text doesn't grow without bound
-# and the conformer cache state doesn't drift over very long sessions.
-# 0.8s @ 80ms-chunks ≈ 10. Tune via SILENCE_RESET_CHUNKS env var.
-_SILENCE_RESET_CHUNKS = int(os.environ.get("SILENCE_RESET_CHUNKS", "20"))
+# Warn (don't drop) when the worker falls behind this far. For a teleprompter,
+# losing words to a silent drop is far worse than a brief latency spike, so the
+# audio queue is unbounded — if inference can't keep up with realtime over a
+# sustained period, you'll see a warning in the log instead of mysterious
+# gaps in the transcript.
+_AUDIO_QUEUE_WARN_LEN = 200  # ~10s of 50ms PCM frames
 
 
 @app.websocket("/v1/audio/stream")
@@ -390,8 +384,8 @@ async def stream_endpoint(ws: WebSocket):
     Server → Client (text frames):
         {"type": "ready"}                                  – on accept.
         {"type": "delta", "text": "<cumulative text>"}     – text grew.
-        {"type": "final", "text": "<final text>"}          – after flush or
-            silence-driven auto-reset.
+        {"type": "final", "text": "<final text>"}          – after explicit
+            flush from the client.
         {"type": "error", "message": "..."}                – fatal error.
 
     Internally we split message receiving from inference: the reader pulls
@@ -406,11 +400,13 @@ async def stream_endpoint(ws: WebSocket):
         return
 
     streamer = StreamingASR(asr_model)
-    queue: asyncio.Queue = asyncio.Queue(maxsize=_AUDIO_QUEUE_MAX)
+    queue: asyncio.Queue = asyncio.Queue()  # unbounded — drop nothing
     closed = asyncio.Event()
+    last_backlog_warn = 0.0
     await ws.send_text(json.dumps({"type": "ready"}))
 
     async def reader() -> None:
+        nonlocal last_backlog_warn
         try:
             while not closed.is_set():
                 msg = await ws.receive()
@@ -421,21 +417,23 @@ async def stream_endpoint(ws: WebSocket):
 
                 data_bytes = msg.get("bytes")
                 if data_bytes:
-                    item = ("audio", data_bytes)
-                    if queue.full():
-                        # Drop the oldest queued audio so we stay close to
-                        # realtime instead of accumulating latency.
-                        try:
-                            queue.get_nowait()
-                            queue.task_done()
-                        except asyncio.QueueEmpty:
-                            pass
-                    await queue.put(item)
+                    queue.put_nowait(("audio", data_bytes))
+                    qsize = queue.qsize()
+                    if qsize >= _AUDIO_QUEUE_WARN_LEN:
+                        now = time.time()
+                        if now - last_backlog_warn > 2.0:
+                            logger.warning(
+                                "audio backlog: %d queued frames (~%.1fs of audio)"
+                                " — inference is falling behind realtime",
+                                qsize,
+                                qsize * 0.05,
+                            )
+                            last_backlog_warn = now
                     continue
 
                 data_text = msg.get("text")
                 if data_text:
-                    await queue.put(("ctrl", data_text))
+                    queue.put_nowait(("ctrl", data_text))
         except WebSocketDisconnect:
             closed.set()
         except Exception:
@@ -445,7 +443,6 @@ async def stream_endpoint(ws: WebSocket):
             await queue.put(("eof", None))  # wake the worker
 
     async def worker() -> None:
-        consecutive_silent = 0
         try:
             while not closed.is_set():
                 kind, payload = await queue.get()
@@ -461,25 +458,6 @@ async def stream_endpoint(ws: WebSocket):
                                 "type": "delta",
                                 "text": streamer.current_text,
                             }))
-
-                        # Silence-driven auto-flush: when the user pauses long
-                        # enough, emit a final and reset state. Avoids
-                        # unbounded cumulative-text growth and keeps the RNNT
-                        # decoder hypothesis bounded.
-                        if streamer.last_chunk_silent:
-                            consecutive_silent += 1
-                        else:
-                            consecutive_silent = 0
-                        if (
-                            consecutive_silent >= _SILENCE_RESET_CHUNKS
-                            and streamer.current_text.strip()
-                        ):
-                            final = await asyncio.to_thread(streamer.flush)
-                            await ws.send_text(json.dumps({
-                                "type": "final",
-                                "text": final,
-                            }))
-                            consecutive_silent = 0
                     elif kind == "ctrl":
                         try:
                             ctrl = json.loads(payload)
@@ -492,10 +470,8 @@ async def stream_endpoint(ws: WebSocket):
                                 "type": "final",
                                 "text": final,
                             }))
-                            consecutive_silent = 0
                         elif t == "reset":
                             streamer.reset()
-                            consecutive_silent = 0
                 finally:
                     queue.task_done()
         except WebSocketDisconnect:

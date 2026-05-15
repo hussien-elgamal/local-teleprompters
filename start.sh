@@ -138,29 +138,73 @@ export AGENT_NAME="$AGENT_NAME_VAL"
 PIDS=()
 SHUTTING_DOWN=0
 
+# Walk the full process tree rooted at `pid` (BFS) and return every PID.
+# We need this because `livekit-agents dev` and `next dev --turbopack` both
+# fork worker subprocesses that don't always honour a SIGTERM sent only to
+# the immediate child — and process-group tricks aren't reliable across the
+# zoo of node/python wrappers we're launching (uv → python → node-gyp →
+# next, etc).
+collect_tree() {
+  local root="$1"
+  local result="$root"
+  local queue="$root"
+  while [ -n "$queue" ]; do
+    local next=""
+    for p in $queue; do
+      local kids
+      kids=$(pgrep -P "$p" 2>/dev/null || true)
+      if [ -n "$kids" ]; then
+        result="$result $kids"
+        next="$next $kids"
+      fi
+    done
+    queue="$next"
+  done
+  echo "$result"
+}
+
+kill_tree() {
+  local sig="$1" pid="$2"
+  local tree
+  tree=$(collect_tree "$pid")
+  for p in $tree; do
+    kill "-$sig" "$p" 2>/dev/null || true
+  done
+}
+
 cleanup() {
   if [ "$SHUTTING_DOWN" -eq 1 ]; then return; fi
   SHUTTING_DOWN=1
   echo
   log "Shutting down..."
+
+  # First pass: SIGTERM each process tree we launched.
   for pid in "${PIDS[@]}"; do
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-    fi
+    kill_tree TERM "$pid"
   done
-  for _ in 1 2 3 4 5; do
-    local still_alive=0
-    for pid in "${PIDS[@]}"; do
-      if kill -0 "$pid" 2>/dev/null; then still_alive=1; fi
-    done
-    [ "$still_alive" -eq 0 ] && break
-    sleep 1
-  done
+
+  # Pattern-based pass: anything whose command line still references our
+  # project root — catches re-parented forks (livekit-agents dev mode and
+  # next dev --turbopack both fork worker processes that don't always
+  # honor SIGTERM through the parent). Scoped to "$ROOT" so it can't
+  # accidentally clobber unrelated processes on the box.
+  pkill -TERM -f "$ROOT/" 2>/dev/null || true
+
+  sleep 2
+
+  # SIGKILL stragglers — both trees and pattern-matched.
   for pid in "${PIDS[@]}"; do
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
+    kill_tree KILL "$pid"
   done
+  pkill -KILL -f "$ROOT/" 2>/dev/null || true
+
+  # Final port-level safety net.
+  for p in 3000 7880 8000; do
+    local pids
+    pids=$(lsof -iTCP:"$p" -sTCP:LISTEN -t 2>/dev/null || true)
+    [ -n "$pids" ] && kill -KILL $pids 2>/dev/null || true
+  done
+
   wait 2>/dev/null || true
 }
 trap 'cleanup; exit 130' INT

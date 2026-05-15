@@ -40,29 +40,45 @@ const REANCHOR_WINDOW = 6;
 /** Minimum matches (out of REANCHOR_WINDOW) required to commit a re-anchor. */
 const REANCHOR_MIN_MATCHES = 3;
 
+/**
+ * A token is a maximal run of letters/digits. Anything else (whitespace,
+ * punctuation, hyphens, apostrophes) is treated as a separator and folded
+ * into the *next* token's `leading` for rendering. This way "human.systems"
+ * (no space — common conformer artifact) and "follow-up" both split into
+ * two flat matchable tokens, while the displayed script still looks the
+ * same because `leading` carries the original separator characters.
+ */
+const WORD_TOKEN_RE = /([^\p{L}\p{N}]*)([\p{L}\p{N}]+)/gu;
+const WORD_ONLY_RE = /[\p{L}\p{N}]+/gu;
+
 export function tokenizeScript(text: string): ScriptToken[] {
   const tokens: ScriptToken[] = [];
-  const re = /(\s*)(\S+)/g;
   let match: RegExpExecArray | null;
   let index = 0;
-  while ((match = re.exec(text)) !== null) {
+  let lastEnd = 0;
+  WORD_TOKEN_RE.lastIndex = 0;
+  while ((match = WORD_TOKEN_RE.exec(text)) !== null) {
     const [, leading, raw] = match;
-    const norm = normalize(raw);
-    if (!norm) continue;
-    tokens.push({ raw, leading: leading ?? '', norm, index: index++ });
+    if (!raw) continue;
+    tokens.push({
+      raw,
+      leading: leading ?? '',
+      norm: raw.toLowerCase(),
+      index: index++,
+    });
+    lastEnd = WORD_TOKEN_RE.lastIndex;
+  }
+  // Any trailing punctuation/whitespace after the final word goes onto that
+  // word's `raw` so the rendered script reproduces the original text exactly.
+  if (tokens.length > 0 && lastEnd < text.length) {
+    const last = tokens[tokens.length - 1];
+    tokens[tokens.length - 1] = { ...last, raw: last.raw + text.slice(lastEnd) };
   }
   return tokens;
 }
 
 export function tokenizeSpoken(text: string): string[] {
-  return text
-    .split(/\s+/)
-    .map(normalize)
-    .filter((w) => w.length > 0);
-}
-
-function normalize(word: string): string {
-  return word.toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
+  return text.toLowerCase().match(WORD_ONLY_RE) ?? [];
 }
 
 /**
