@@ -2,7 +2,7 @@
 
 > **A voice-driven teleprompter that runs entirely on your laptop.**
 
-Open a script. Hit start. Read out loud. The page scrolls under your voice, **word by word**, driven by a multilingual 600M-parameter speech model running locally. Read in English, Spanish, Japanese, or any of 35+ languages — the model detects the language automatically (or pin one with `STT_LANGUAGE`). No cloud transcription, no API keys, no usage fees — your voice never leaves the machine.
+Open a script, hit start and read out loud! The page scrolls under your voice, **word by word**, driven by NVIDIA's multilingual 600M-parameter speech model running locally. Read in English, Spanish, Japanese, or any of 35+ languages — the model detects the language automatically (or pin one with `STT_LANGUAGE`). Your voice never leaves the machine.
 
 ![The teleprompter home screen](assets/teleprompter.png)
 
@@ -23,7 +23,7 @@ On first run, `start.sh` will install dependencies — pulling `torch` and NVIDI
 - **Zero cloud bill.** A teleprompter is a "20 minutes of mic" workload. That gets expensive fast at $0.01–0.05/min cloud STT pricing. Local is free.
 - **No latency floor.** End-of-utterance to final transcript is consistently <150ms on Apple Silicon, around 100ms on a real GPU. Word-level streaming starts within ~80ms of speech.
 - **Privacy.** Your voice and your script never leave the machine.
-- **It's fun.** The model is small enough that you can watch it think.
+- **It's fun.** 
 
 ## Requirements
 
@@ -33,7 +33,7 @@ On first run, `start.sh` will install dependencies — pulling `torch` and NVIDI
 - **Node 20+ and `pnpm`** — `npm i -g pnpm` or `brew install pnpm`
 - **Homebrew** on macOS (used to install one binary if it isn't already on PATH)
 
-A CUDA GPU is not required. On Apple Silicon the model runs on MPS automatically. CPU also works, just slower.
+A CUDA GPU is not required. On Apple Silicon the model runs on MPS automatically. CPU also works, just slower. GPU does work best though.
 
 ## Scripts
 
@@ -49,7 +49,7 @@ The DB is just a regular SQLite file — open it with any SQLite tool, back it u
 
 ![The prompter view, highlighting words as you say them](assets/script.png)
 
-Speech recognition gives you words. Turning those into the right *script position* — even when you stumble, skip a sentence, or re-read a paragraph — is the actually-interesting part. The matcher lives in [`frontend/lib/teleprompter/position-tracker.ts`](frontend/lib/teleprompter/position-tracker.ts):
+Speech recognition gives you words. Turning those into the right *script position* — even when you stumble, skip a sentence, or re-read a paragraph — is the interesting part. The matcher lives in [`frontend/lib/teleprompter/position-tracker.ts`](frontend/lib/teleprompter/position-tracker.ts):
 
 - **Forward-only** under normal flow. Each new spoken word scans an 18-word lookahead from the current cursor.
 - **Bigram confirmation** for non-local jumps. A far match (3–17 words ahead) only commits if the *previous* spoken word also confirmed nearby — stops stopwords ("the", "is", "of") from yanking the cursor ten words ahead.
