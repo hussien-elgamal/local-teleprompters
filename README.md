@@ -2,7 +2,7 @@
 
 > **A voice-driven teleprompter that runs entirely on your laptop.**
 
-Open a script. Hit start. Read out loud. The page scrolls under your voice, **word by word**, driven by a 600M-parameter speech model running locally. No cloud transcription, no API keys, no usage fees — your voice never leaves the machine.
+Open a script. Hit start. Read out loud. The page scrolls under your voice, **word by word**, driven by a multilingual 600M-parameter speech model running locally. Read in English, Spanish, Japanese, or any of 35+ languages — the model detects the language automatically (or pin one with `STT_LANGUAGE`). No cloud transcription, no API keys, no usage fees — your voice never leaves the machine.
 
 ## Quickstart
 
@@ -77,7 +77,7 @@ Most of the interesting parts:
 
 ## Credits
 
-- **Speech model:** NVIDIA's [`nemotron-speech-streaming-en-0.6b`](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b), a cache-aware FastConformer-RNNT.
+- **Speech model:** NVIDIA's [`nemotron-asr-streaming-multilingual-0.6b`](https://huggingface.co/nvidia/nemotron-asr-streaming-multilingual-0.6b), a multilingual (35+ languages) cache-aware FastConformer-RNNT.
 - **STT server scaffold:** [`fastapi-nemotron-speech-streaming`](https://github.com/ShayneP/fastapi-nemotron-speech-streaming).
 - **Frontend starter:** [`livekit-examples/agent-starter-react`](https://github.com/livekit-examples/agent-starter-react).
 

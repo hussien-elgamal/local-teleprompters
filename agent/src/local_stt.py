@@ -43,9 +43,18 @@ class LocalNemotronSTT(stt.STT):
         base_url: HTTP base URL including the /v1 prefix
             (e.g. ``http://localhost:8000/v1``). Converted internally to ws(s)
             and pointed at ``/v1/audio/stream``.
+        language: target language for the multilingual model. A code like
+            ``"es-ES"`` / ``"ja-JP"`` pins one language; ``"auto"`` (default)
+            lets the model detect the language from the audio. Sent to the
+            server as a ``config`` control message when the stream opens.
     """
 
-    def __init__(self, *, base_url: str = "http://localhost:8000/v1") -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str = "http://localhost:8000/v1",
+        language: str = "auto",
+    ) -> None:
         super().__init__(
             capabilities=stt.STTCapabilities(
                 streaming=True,
@@ -53,6 +62,7 @@ class LocalNemotronSTT(stt.STT):
             )
         )
         self._ws_url = _http_to_ws_stream_url(base_url)
+        self._default_language = language
 
     @property
     def label(self) -> str:
@@ -75,9 +85,13 @@ class LocalNemotronSTT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> LocalNemotronSpeechStream:
+        # Per-stream override (e.g. AgentSession(stt=..., language="fr-FR"))
+        # falls back to the instance default.
+        resolved = language if language is not NOT_GIVEN else self._default_language
         return LocalNemotronSpeechStream(
             stt=self,
             ws_url=self._ws_url,
+            language=resolved,
             conn_options=conn_options,
         )
 
@@ -88,6 +102,7 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
         *,
         stt: LocalNemotronSTT,
         ws_url: str,
+        language: str = "auto",
         conn_options: APIConnectOptions,
     ) -> None:
         super().__init__(
@@ -96,7 +111,8 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
             sample_rate=SAMPLE_RATE,
         )
         self._ws_url = ws_url
-        self._language = LanguageCode("en")
+        self._target_lang = language
+        self._language = LanguageCode(language)
 
     @utils.log_exceptions(logger=None)
     async def _run(self) -> None:
@@ -138,6 +154,10 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
             raise APIConnectionError(
                 f"Could not connect to local STT at {self._ws_url}: {e}"
             ) from e
+
+        # Pin the target language before any audio so the first chunk is decoded
+        # with the right language prompt. "auto" lets the model detect it.
+        await ws.send_str(json.dumps({"type": "config", "language": self._target_lang}))
 
         try:
             send_task = asyncio.create_task(self._send_loop(ws))

@@ -1,9 +1,19 @@
 """
-OpenAI-compatible STT server wrapping NVIDIA's nemotron-speech-streaming-en-0.6b model.
+OpenAI-compatible STT server wrapping NVIDIA's
+nemotron-asr-streaming-multilingual-0.6b model.
+
+Same cache-aware FastConformer-RNNT streaming harness as the en-0.6b server,
+now pointed at the multilingual checkpoint. The multilingual model is a
+*prompted* ASR model: a language-ID prompt (`target_lang`) steers decoding,
+or `auto` lets the model detect the language from the audio.
 
 Exposes:
-    POST /v1/audio/transcriptions   OpenAI-compatible (whole-file).
+    POST /v1/audio/transcriptions   OpenAI-compatible (whole-file). The
+                                    `language` form field selects a target
+                                    language (e.g. "es-ES"); omit it for `auto`.
     WS   /v1/audio/stream           Live PCM-in / text-deltas-out streaming.
+                                    Send {"type": "config", "language": "es-ES"}
+                                    before audio to pin a language.
     GET  /v1/models                 Model listing.
     GET  /health                    Liveness/readiness.
 
@@ -17,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -34,10 +45,20 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 logger = logging.getLogger("stt-server")
 logging.basicConfig(level=logging.INFO)
 
-MODEL_NAME = "nvidia/nemotron-speech-streaming-en-0.6b"
-MODEL_ID = "nemotron-speech-streaming"
+MODEL_NAME = "nvidia/nemotron-asr-streaming-multilingual-0.6b"
+MODEL_ID = "nemotron-asr-streaming-multilingual"
 TARGET_SAMPLE_RATE = 16000
 MEL_HOP_SAMPLES = 160  # 10ms hop @ 16kHz, standard for this preprocessor
+
+# Default target language for decoding. "auto" lets the model detect the
+# language from the audio; pass a code like "es-ES" / "ja-JP" to pin one.
+# Per-request (REST) and per-connection (WS) values override this.
+DEFAULT_TARGET_LANG = os.environ.get("STT_TARGET_LANG", "auto")
+
+# Cache-aware right-context knob (encoder lookahead). The model card documents
+# [56,0] [56,1] [56,3] (default) [56,6] [56,13]: the second value trades
+# latency for accuracy — 0 is lowest-latency, 13 is most accurate.
+ATT_CONTEXT_SIZE = os.environ.get("STT_ATT_CONTEXT_SIZE", "[56,3]")
 
 asr_model = None
 
@@ -52,6 +73,72 @@ def _try_empty_cache(device) -> None:
         pass
 
 
+def _parse_att_context(s: str) -> list[int]:
+    try:
+        return [int(x) for x in s.strip("[] ").split(",") if x.strip()]
+    except Exception:
+        return [56, 3]
+
+
+# The multilingual model emits a trailing language tag like " <es-ES>" (and
+# sometimes mid-stream at segment ends). The en-0.6b model never did, so the
+# original harness had no stripping; left in, the tag pollutes the cursor matcher.
+_LANG_TAG_RE = re.compile(r"\s*<[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?>\s*")
+
+
+def _strip_lang_tags(text: str) -> str:
+    return _LANG_TAG_RE.sub(" ", text).strip()
+
+
+def _scfg_val(v):
+    """Steady-state value from a streaming_cfg field.
+
+    These fields are either a scalar or a 2-list ``[first_chunk, steady_state]``.
+    We want the steady-state (index 1) value for continuous streaming.
+    """
+    if isinstance(v, (list, tuple)):
+        return v[1] if len(v) > 1 else v[0]
+    return v
+
+
+def apply_target_lang(model, target_lang: str) -> str:
+    """Condition the prompted RNNT decoder on a target language.
+
+    nemotron-asr-streaming-multilingual is a *prompted* ASR model: a language-ID
+    prompt steers decoding. The model card exposes this as the `target_lang`
+    argument — a code like "es-ES", or "auto" for language-agnostic decoding.
+    NeMo carries that prompt on the model's decoding config rather than as a
+    `conformer_stream_step` kwarg, so we set it once before streaming.
+
+    NOTE: this is the single integration seam to re-confirm against the public
+    weights (releasing 2026-06-05). Everything else in this server is the proven
+    en-0.6b streaming harness. We set the value best-effort and never raise: an
+    attribute mismatch degrades to the model's default (auto) rather than
+    crashing the stream.
+    """
+    lang = (target_lang or "auto").strip()
+    # The streaming decoder reads its language prompt from an inference-prompt
+    # index that `conformer_stream_step` injects into the encoder output
+    # (`set_inference_prompt`). Setting `decoding_cfg.target_lang` only affects
+    # the offline `transcribe()` dataloader path and is a no-op for streaming —
+    # which is why the prompt previously never took effect on the live socket.
+    try:
+        if hasattr(model, "set_inference_prompt"):
+            model.set_inference_prompt(lang)
+        else:
+            decoding_cfg = model.cfg.decoding
+            decoding_cfg.target_lang = lang
+            if hasattr(model, "change_decoding_strategy"):
+                model.change_decoding_strategy(decoding_cfg)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "Could not set target_lang=%s (%s); falling back to model default", lang, e
+        )
+        if lang != "auto":
+            return apply_target_lang(model, "auto")
+    return lang
+
+
 def load_model():
     global asr_model
     logger.info("Loading model %s ...", MODEL_NAME)
@@ -59,6 +146,15 @@ def load_model():
 
     asr_model = nemo_asr.models.ASRModel.from_pretrained(MODEL_NAME)
     asr_model.eval()
+
+    # Pin the streaming lookahead and apply the default language prompt.
+    try:
+        asr_model.encoder.set_default_att_context_size(_parse_att_context(ATT_CONTEXT_SIZE))
+        logger.info("att_context_size = %s", ATT_CONTEXT_SIZE)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not set att_context_size=%s (%s)", ATT_CONTEXT_SIZE, e)
+    apply_target_lang(asr_model, DEFAULT_TARGET_LANG)
+    logger.info("default target_lang = %s", DEFAULT_TARGET_LANG)
 
     if torch.cuda.is_available():
         asr_model = asr_model.cuda()
@@ -245,6 +341,96 @@ async def sse_generator(audio: np.ndarray):
 # Live WebSocket streaming
 # ---------------------------------------------------------------------------
 
+class _CacheFeatureBuffer:
+    """Rolling ``(pre_encode_cache + chunk)`` mel-feature window for cache-aware
+    streaming.
+
+    Each step exposes a window whose leading ``precache`` frames are the real
+    previous-chunk features (the encoder's left context) and whose trailing
+    ``chunk`` frames are new — exactly what cache-aware streaming consumes. Two
+    details make small / low-latency chunks decode correctly:
+
+    * Features are extracted **without** normalization and the **whole window is
+      normalized together** on read, so normalization statistics stay
+      consistent across chunks. Per-chunk normalization swings wildly between
+      chunks and collapses the transcript at small chunk sizes.
+    * A short audio look-back is prepended before feature extraction so the
+      chunk's first mel frame is windowed continuously across the seam.
+
+    This is the incremental, single-stream form of NeMo's
+    ``CacheAwareStreamingAudioBuffer`` / ``StreamingFeatureBufferer``
+    (``nemo.collections.asr.parts.utils.streaming_utils``).
+    """
+
+    def __init__(self, model, chunk_frames: int, precache_frames: int):
+        import copy
+
+        from omegaconf import OmegaConf
+        from nemo.collections.asr.parts.preprocessing.features import normalize_batch
+
+        self._normalize_batch = normalize_batch
+        self.device = model.device
+        self.chunk_frames = chunk_frames
+        self.precache_frames = precache_frames
+        self.buffer_frames = precache_frames + chunk_frames
+        self.hop = MEL_HOP_SAMPLES
+        self.chunk_samples = chunk_frames * self.hop
+        # A few hops of look-back so the chunk's first frame has a full window.
+        self.look_back = 2 * self.hop
+
+        cfg = copy.deepcopy(model._cfg)
+        OmegaConf.set_struct(cfg.preprocessor, False)
+        # Normalize the whole window ourselves (below); extract raw features here.
+        self.normalize_type = cfg.preprocessor.normalize
+        cfg.preprocessor.normalize = "None"
+        cfg.preprocessor.dither = 0.0
+        cfg.preprocessor.pad_to = 0
+        self.raw_preprocessor = model.from_config_dict(cfg.preprocessor).to(self.device)
+        self.n_feat = cfg.preprocessor.features
+        self.reset()
+
+    def reset(self) -> None:
+        self.sample_ring = torch.zeros(
+            self.chunk_samples + self.look_back, dtype=torch.float32, device=self.device
+        )
+        # Seed the buffer with the raw features of silence so the leading
+        # context frames carry the model's zero-level rather than literal zeros.
+        silence = torch.zeros(
+            self.buffer_frames * self.hop + self.look_back,
+            dtype=torch.float32, device=self.device,
+        )
+        zero_level = self._extract(silence)[:, :1]
+        self.feature_buffer = zero_level.repeat(1, self.buffer_frames).contiguous()
+
+    def _extract(self, samples: torch.Tensor) -> torch.Tensor:
+        signal = samples.unsqueeze(0)
+        length = torch.tensor([samples.shape[0]], device=self.device)
+        feats, _ = self.raw_preprocessor(input_signal=signal, length=length)
+        return feats.squeeze(0)  # (n_feat, T)
+
+    def update(self, chunk_audio: torch.Tensor) -> None:
+        """Shift one ``chunk_frames`` chunk of audio into the rolling window."""
+        ring = self.sample_ring
+        ring[: -self.chunk_samples] = ring[self.chunk_samples :].clone()
+        ring[-self.chunk_samples :] = chunk_audio
+        feats = self._extract(ring)
+        chunk_feats = feats[:, -self.chunk_frames :]
+        if chunk_feats.shape[1] < self.chunk_frames:  # short framing → left-pad
+            pad = self.feature_buffer[:, -1:].repeat(1, self.chunk_frames - chunk_feats.shape[1])
+            chunk_feats = torch.cat([pad, chunk_feats], dim=1)
+        self.feature_buffer[:, : -self.chunk_frames] = self.feature_buffer[:, self.chunk_frames :].clone()
+        self.feature_buffer[:, -self.chunk_frames :] = chunk_feats
+
+    def normalized_window(self):
+        """Return ``(processed_signal, length)`` for the whole window."""
+        x = self.feature_buffer.unsqueeze(0)  # (1, n_feat, buffer_frames)
+        seq_len = torch.tensor([self.buffer_frames], device=self.device)
+        normed, _, _ = self._normalize_batch(
+            x=x, seq_len=seq_len, normalize_type=self.normalize_type
+        )
+        return normed, seq_len
+
+
 class StreamingASR:
     """Stateful wrapper around conformer_stream_step for an open audio stream.
 
@@ -263,18 +449,22 @@ class StreamingASR:
     works for callers that need it.
     """
 
-    def __init__(self, model):
+    def __init__(self, model, target_lang: str = DEFAULT_TARGET_LANG):
         self.model = model
         self.device = model.device
+        self.target_lang = apply_target_lang(model, target_lang)
 
+        # Chunk geometry is *derived* from the model's streaming config — we
+        # never impose a chunk_size (per NVIDIA, that knob is only for
+        # full-context models; here att_context_size is the only latency dial).
+        # We feed at the steady-state chunk (index [1] when the cfg is a list).
         scfg = model.encoder.streaming_cfg
-        cs = scfg.chunk_size[0] if isinstance(scfg.chunk_size, (list, tuple)) else scfg.chunk_size
-        self.chunk_mel_frames = cs
-        self.chunk_audio_samples = cs * MEL_HOP_SAMPLES
+        self.chunk_mel_frames = _scfg_val(scfg.chunk_size)
+        self.chunk_audio_samples = self.chunk_mel_frames * MEL_HOP_SAMPLES
+        self.precache_mel = _scfg_val(scfg.pre_encode_cache_size)
+        self.drop_extra_pre_encoded = getattr(scfg, "drop_extra_pre_encoded", 0)
 
-        pre_cache = scfg.pre_encode_cache_size
-        self.pre_cache_mel = pre_cache[0] if isinstance(pre_cache, (list, tuple)) else pre_cache
-
+        self._buffer = _CacheFeatureBuffer(model, self.chunk_mel_frames, self.precache_mel)
         self.reset()
 
     def reset(self):
@@ -284,8 +474,17 @@ class StreamingASR:
         self.previous_hypotheses = None
         self.current_text = ""
         self.audio_buffer = np.zeros(0, dtype=np.float32)
-        self._first_chunk = True
+        self._buffer.reset()
         self._chunks_since_cache_clear = 0
+
+    def set_target_lang(self, target_lang: str) -> None:
+        """Re-prompt the decoder mid-connection and reset stream state.
+
+        Switching languages changes the decoder prompt, so we reset the encoder
+        cache and RNNT hypothesis to avoid bleeding context across languages.
+        """
+        self.target_lang = apply_target_lang(self.model, target_lang)
+        self.reset()
 
     def feed(self, pcm_f32: np.ndarray) -> bool:
         """Append samples and process whole chunks. Returns True if text grew."""
@@ -311,43 +510,43 @@ class StreamingASR:
 
     def flush(self) -> str:
         """Drain any leftover audio, return the final cumulative text, then reset."""
-        if len(self.audio_buffer) > 0:
-            new_text = self._process_chunk(self.audio_buffer)
+        leftover = self.audio_buffer
+        # Pad a trailing partial chunk up to a full chunk so the final words
+        # still decode (a short chunk would otherwise sit in the buffer unseen).
+        if 0 < len(leftover) < self.chunk_audio_samples:
+            leftover = np.concatenate(
+                [leftover, np.zeros(self.chunk_audio_samples - len(leftover), dtype=np.float32)]
+            )
+        if len(leftover) >= self.chunk_audio_samples:
+            new_text = self._process_chunk(leftover[: self.chunk_audio_samples], is_final=True)
             if new_text:
                 self.current_text = new_text
-            self.audio_buffer = np.zeros(0, dtype=np.float32)
+        self.audio_buffer = np.zeros(0, dtype=np.float32)
         final = self.current_text.strip()
         self.reset()
         return final
 
-    def _process_chunk(self, audio: np.ndarray) -> str:
+    def _process_chunk(self, audio: np.ndarray, is_final: bool = False) -> str:
         with torch.no_grad():
-            audio_tensor = torch.tensor(audio).unsqueeze(0).to(self.device)
-            audio_len = torch.tensor([audio.shape[0]], dtype=torch.long).to(self.device)
-            processed, processed_len = self.model.preprocessor(
-                input_signal=audio_tensor, length=audio_len,
-            )
+            chunk = torch.from_numpy(np.ascontiguousarray(audio)).float().to(self.device)
+            self._buffer.update(chunk)
+            processed, processed_len = self._buffer.normalized_window()
 
-            # On the very first chunk only, prepend pre-encode cache zeros so
-            # the encoder gets the same left-context shape as the offline path.
-            if self._first_chunk and self.pre_cache_mel > 0:
-                pad = torch.zeros(
-                    processed.shape[0], processed.shape[1], self.pre_cache_mel,
-                    device=self.device, dtype=processed.dtype,
-                )
-                processed = torch.cat([pad, processed], dim=2)
-                processed_len = torch.tensor(
-                    [processed.shape[2]], dtype=torch.long
-                ).to(self.device)
-            self._first_chunk = False
-
+            # The window always carries `precache` leading context frames (real
+            # features, or the seeded zero-level on the first chunk), so the drop
+            # count is constant — no first-chunk special-casing needed.
+            # Mid-stream we drop the chunk's right-context-less trailing frames
+            # (they re-emit next chunk with context); on the final chunk we keep
+            # them so the last words aren't truncated.
             result = self.model.conformer_stream_step(
                 processed_signal=processed,
                 processed_signal_length=processed_len,
                 cache_last_channel=self.cache_ch,
                 cache_last_time=self.cache_t,
                 cache_last_channel_len=self.cache_ch_len,
+                keep_all_outputs=is_final,
                 previous_hypotheses=self.previous_hypotheses,
+                drop_extra_pre_encoded=self.drop_extra_pre_encoded,
                 return_transcription=True,
             )
 
@@ -359,7 +558,8 @@ class StreamingASR:
 
             if best_hyp and len(best_hyp) > 0:
                 hyp = best_hyp[0]
-                return hyp.text if hasattr(hyp, "text") else str(hyp)
+                text = hyp.text if hasattr(hyp, "text") else str(hyp)
+                return _strip_lang_tags(text)
             return self.current_text
 
 
@@ -378,6 +578,9 @@ async def stream_endpoint(ws: WebSocket):
     Client → Server:
         binary frames: int16 little-endian PCM @ 16kHz mono.
         text frames: JSON control messages.
+            {"type": "config", "language": "es-ES"}
+                                – set the target language (or "auto"); resets
+                                  state. Send before audio to pin a language.
             {"type": "flush"}   – emit a final, reset state, keep socket open.
             {"type": "reset"}   – silently reset state.
 
@@ -464,7 +667,14 @@ async def stream_endpoint(ws: WebSocket):
                         except Exception:
                             continue
                         t = ctrl.get("type")
-                        if t == "flush":
+                        if t == "config":
+                            lang = ctrl.get("language") or DEFAULT_TARGET_LANG
+                            await asyncio.to_thread(streamer.set_target_lang, lang)
+                            await ws.send_text(json.dumps({
+                                "type": "config",
+                                "language": streamer.target_lang,
+                            }))
+                        elif t == "flush":
                             final = await asyncio.to_thread(streamer.flush)
                             await ws.send_text(json.dumps({
                                 "type": "final",
@@ -521,6 +731,12 @@ async def transcribe(
 
     is_stream = stream is not None and stream.lower() in ("true", "1", "yes")
 
+    # Apply the requested language prompt (defaults to "auto"). This conditions
+    # the shared model, so for the bundled single-user teleprompter setup this
+    # is fine; a multi-tenant deployment should hold one model per language or
+    # serialize requests.
+    resolved_lang = apply_target_lang(asr_model, language or DEFAULT_TARGET_LANG)
+
     audio_bytes = await file.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Empty audio file")
@@ -549,7 +765,7 @@ async def transcribe(
         return JSONResponse(content={
             "text": text,
             "task": "transcribe",
-            "language": "en",
+            "language": resolved_lang,
             "duration": None,
         })
     else:

@@ -92,7 +92,7 @@ export default async function RootLayout({ children }: RootLayoutProps) {
               <a
                 target="_blank"
                 rel="noopener noreferrer"
-                href="https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b"
+                href="https://huggingface.co/nvidia/nemotron-asr-streaming-multilingual-0.6b"
                 className="underline underline-offset-4"
               >
                 Nemotron Speech

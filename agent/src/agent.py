@@ -32,9 +32,12 @@ async def entrypoint(ctx: JobContext):
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
 
     stt_base_url = os.environ.get("STT_BASE_URL", "http://localhost:8000/v1")
+    # "auto" lets the multilingual model detect the language from the audio.
+    # Pin one (e.g. STT_LANGUAGE=es-ES) to avoid code-switching on short phrases.
+    stt_language = os.environ.get("STT_LANGUAGE", "auto")
 
     session = AgentSession(
-        stt=LocalNemotronSTT(base_url=stt_base_url),
+        stt=LocalNemotronSTT(base_url=stt_base_url, language=stt_language),
     )
 
     @session.on("user_input_transcribed")

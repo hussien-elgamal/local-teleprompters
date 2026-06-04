@@ -30,34 +30,34 @@ pip install torch torchaudio
 echo "Installing server dependencies..."
 pip install -r requirements.txt
 
-# Install NeMo toolkit with ASR support, handling triton issue on Mac
-echo "Installing NeMo toolkit..."
+# Install NeMo toolkit with ASR support.
+#
+# The multilingual checkpoint needs the prompt/language-ID support that lands
+# in NeMo's early-access branch. We install from that branch and strip triton
+# (which doesn't build on Mac). When this support ships in a tagged NeMo
+# release (25.11+), swap the block below for: pip install "nemo-toolkit[asr]>=25.11"
+echo "Installing NeMo toolkit (early-access multilingual branch)..."
 
-# Try the simple path first
-if pip install "nemo-toolkit[asr]" 2>/dev/null; then
-    echo "NeMo installed successfully"
-else
-    echo "Standard install failed (likely triton issue on Mac), trying workaround..."
+NEMO_REPO="${NEMO_REPO:-https://github.com/kingformatty/NeMo.git}"
+NEMO_BRANCH="${NEMO_BRANCH:-prompt_unitifed_architecture_hf_EA}"
 
-    # Clone and install from source with triton removed
-    NEMO_TMP=$(mktemp -d)
-    echo "Cloning NeMo to $NEMO_TMP..."
-    git clone --depth 1 https://github.com/NVIDIA/NeMo.git "$NEMO_TMP/NeMo"
-    cd "$NEMO_TMP/NeMo"
+NEMO_TMP=$(mktemp -d)
+echo "Cloning $NEMO_REPO @ $NEMO_BRANCH to $NEMO_TMP..."
+git clone --depth 1 --branch "$NEMO_BRANCH" "$NEMO_REPO" "$NEMO_TMP/NeMo"
+cd "$NEMO_TMP/NeMo"
 
-    # Remove triton from all requirement files
-    find . -name "*.txt" -path "*/requirements/*" -exec sed -i '' '/triton/d' {} + 2>/dev/null || true
-    sed -i '' '/triton/d' requirements.txt 2>/dev/null || true
+# Remove triton from all requirement files (doesn't build on Mac)
+find . -name "*.txt" -path "*/requirements/*" -exec sed -i '' '/triton/d' {} + 2>/dev/null || true
+sed -i '' '/triton/d' requirements.txt 2>/dev/null || true
 
-    # Also patch setup.cfg / pyproject.toml if triton appears
-    find . -maxdepth 1 \( -name "setup.cfg" -o -name "pyproject.toml" \) -exec sed -i '' '/triton/d' {} + 2>/dev/null || true
+# Also patch setup.cfg / pyproject.toml if triton appears
+find . -maxdepth 1 \( -name "setup.cfg" -o -name "pyproject.toml" \) -exec sed -i '' '/triton/d' {} + 2>/dev/null || true
 
-    pip install ".[asr]"
-    cd - > /dev/null
+pip install ".[asr]"
+cd - > /dev/null
 
-    echo "NeMo installed from source (triton excluded)"
-    rm -rf "$NEMO_TMP"
-fi
+echo "NeMo installed from $NEMO_BRANCH (triton excluded)"
+rm -rf "$NEMO_TMP"
 
 # Install Hugging Face hub for model download
 pip install huggingface_hub
