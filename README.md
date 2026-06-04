@@ -4,6 +4,8 @@
 
 Open a script. Hit start. Read out loud. The page scrolls under your voice, **word by word**, driven by a multilingual 600M-parameter speech model running locally. Read in English, Spanish, Japanese, or any of 35+ languages — the model detects the language automatically (or pin one with `STT_LANGUAGE`). No cloud transcription, no API keys, no usage fees — your voice never leaves the machine.
 
+![The teleprompter home screen](assets/teleprompter.png)
+
 ## Quickstart
 
 ```bash
@@ -19,7 +21,7 @@ On first run, `start.sh` will install dependencies — pulling `torch` and NVIDI
 ## Why local?
 
 - **Zero cloud bill.** A teleprompter is a "20 minutes of mic" workload. That gets expensive fast at $0.01–0.05/min cloud STT pricing. Local is free.
-- **No latency floor.** End-of-utterance to final transcript is consistently <150ms on Apple Silicon, <30ms on a real GPU. Word-level streaming starts within ~80ms of speech.
+- **No latency floor.** End-of-utterance to final transcript is consistently <150ms on Apple Silicon, around 100ms on a real GPU. Word-level streaming starts within ~80ms of speech.
 - **Privacy.** Your voice and your script never leave the machine.
 - **It's fun.** The model is small enough that you can watch it think.
 
@@ -44,6 +46,8 @@ Scripts are stored in a local SQLite database at `frontend/data/scripts.db`. The
 The DB is just a regular SQLite file — open it with any SQLite tool, back it up by copying it, or move it elsewhere with `SCRIPTS_DB_PATH=/path/to/scripts.db`.
 
 ## How the cursor follows your voice
+
+![The prompter view, highlighting words as you say them](assets/script.png)
 
 Speech recognition gives you words. Turning those into the right *script position* — even when you stumble, skip a sentence, or re-read a paragraph — is the actually-interesting part. The matcher lives in [`frontend/lib/teleprompter/position-tracker.ts`](frontend/lib/teleprompter/position-tracker.ts):
 
@@ -77,7 +81,7 @@ Most of the interesting parts:
 
 ## Credits
 
-- **Speech model:** NVIDIA's [`nemotron-asr-streaming-multilingual-0.6b`](https://huggingface.co/nvidia/nemotron-asr-streaming-multilingual-0.6b), a multilingual (35+ languages) cache-aware FastConformer-RNNT.
+- **Speech model:** NVIDIA's [`nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b), a multilingual (35+ languages) cache-aware FastConformer-RNNT.
 - **STT server scaffold:** [`fastapi-nemotron-speech-streaming`](https://github.com/ShayneP/fastapi-nemotron-speech-streaming).
 - **Frontend starter:** [`livekit-examples/agent-starter-react`](https://github.com/livekit-examples/agent-starter-react).
 

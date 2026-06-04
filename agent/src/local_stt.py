@@ -44,7 +44,7 @@ class LocalNemotronSTT(stt.STT):
             (e.g. ``http://localhost:8000/v1``). Converted internally to ws(s)
             and pointed at ``/v1/audio/stream``.
         language: target language for the multilingual model. A code like
-            ``"es-ES"`` / ``"ja-JP"`` pins one language; ``"auto"`` (default)
+            ``"es-US"`` / ``"ja-JP"`` pins one language; ``"auto"`` (default)
             lets the model detect the language from the audio. Sent to the
             server as a ``config`` control message when the stream opens.
     """
@@ -85,8 +85,6 @@ class LocalNemotronSTT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> LocalNemotronSpeechStream:
-        # Per-stream override (e.g. AgentSession(stt=..., language="fr-FR"))
-        # falls back to the instance default.
         resolved = language if language is not NOT_GIVEN else self._default_language
         return LocalNemotronSpeechStream(
             stt=self,
@@ -116,8 +114,6 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
 
     @utils.log_exceptions(logger=None)
     async def _run(self) -> None:
-        # Default ClientSession timeout is 5min total; an STT WebSocket should
-        # stay open for the lifetime of the room. Disable it.
         timeout = aiohttp.ClientTimeout(total=None, connect=15.0)
         session = aiohttp.ClientSession(timeout=timeout)
         try:
@@ -125,7 +121,6 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
             while True:
                 try:
                     await self._run_once(session)
-                    # Clean exit (input channel closed) — done.
                     return
                 except (
                     aiohttp.ClientError,
@@ -133,7 +128,6 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
                     asyncio.TimeoutError,
                     ConnectionError,
                 ):
-                    # Transient: log, back off, retry.
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 10.0)
         finally:
@@ -144,8 +138,8 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
             ws = await asyncio.wait_for(
                 session.ws_connect(
                     self._ws_url,
-                    heartbeat=20.0,    # client-side keepalive
-                    autoping=True,     # auto-respond to server pings
+                    heartbeat=20.0,
+                    autoping=True,
                     receive_timeout=None,
                 ),
                 timeout=self._conn_options.timeout,
@@ -155,8 +149,6 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
                 f"Could not connect to local STT at {self._ws_url}: {e}"
             ) from e
 
-        # Pin the target language before any audio so the first chunk is decoded
-        # with the right language prompt. "auto" lets the model detect it.
         await ws.send_str(json.dumps({"type": "config", "language": self._target_lang}))
 
         try:
@@ -182,7 +174,6 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
                 await ws.close()
 
     async def _send_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        # Forward 50ms PCM chunks; the server batches into model-sized chunks itself.
         audio_bstream = utils.audio.AudioByteStream(
             sample_rate=SAMPLE_RATE,
             num_channels=NUM_CHANNELS,
@@ -236,4 +227,3 @@ class LocalNemotronSpeechStream(stt.SpeechStream):
                 raise APIConnectionError(
                     f"Local STT error: {payload.get('message', 'unknown')}"
                 )
-            # "ready" — handshake ack, no-op

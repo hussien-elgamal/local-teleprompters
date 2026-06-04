@@ -27,13 +27,9 @@ server = AgentServer()
 async def entrypoint(ctx: JobContext):
     ctx.log_context_fields = {"room": ctx.room.name}
 
-    # Canonical order: connect, then start the session. Internal
-    # `set_attributes` calls inside session.start need a connected room.
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
 
     stt_base_url = os.environ.get("STT_BASE_URL", "http://localhost:8000/v1")
-    # "auto" lets the multilingual model detect the language from the audio.
-    # Pin one (e.g. STT_LANGUAGE=es-ES) to avoid code-switching on short phrases.
     stt_language = os.environ.get("STT_LANGUAGE", "auto")
 
     session = AgentSession(
@@ -45,8 +41,6 @@ async def entrypoint(ctx: JobContext):
         marker = "final" if ev.is_final else "interim"
         logger.info(f"[{marker}] {ev.transcript}")
 
-    # No TTS, so disable the audio output channel — keeps RoomIO from spinning
-    # up a TranscriptSynchronizer waiting on a never-published audio track.
     await session.start(
         agent=Agent(instructions="Transcribe the user's speech."),
         room=ctx.room,
