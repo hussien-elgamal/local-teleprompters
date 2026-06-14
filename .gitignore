@@ -18,3 +18,5 @@ livekit-server/bin/
 .env
 .env.*
 !.env.example
+stt-server/models/ 
+stt-server/models/ 

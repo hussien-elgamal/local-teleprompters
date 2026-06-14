@@ -1,25 +1,29 @@
 """
-OpenAI-compatible STT server wrapping NVIDIA's
-nemotron-3.5-asr-streaming-0.6b model.
+OpenAI-compatible STT server — multi-model edition.
 
-Wraps NVIDIA's nemotron-3.5-asr-streaming-0.6b, a cache-aware
-FastConformer-RNNT model. It's a *prompted* ASR model: a language-ID prompt
-(`target_lang`) steers decoding, or `auto` lets the model detect the
-language from the audio.
+Supports two ASR backends selected via STT_MODEL env var:
+
+  STT_MODEL=nemotron  (default)
+      nvidia/nemotron-3.5-asr-streaming-0.6b
+      Cache-Aware Streaming RNNT — real streaming via /v1/audio/stream.
+
+  STT_MODEL=egyptalk
+      NAMAA-Space/EgypTalk-ASR-v2
+      FastConformer Hybrid Large — Egyptian dialect.
+      Uses model.transcribe() (pseudo-streaming on the WS endpoint).
+
+Model files must be placed manually by the operator:
+    models/nemotron/model.nemo
+    models/egyptalk/model.nemo
 
 Exposes:
-    POST /v1/audio/transcriptions   OpenAI-compatible (whole-file). The
-                                    `language` form field selects a target
-                                    language (e.g. "es-US"); omit it for `auto`.
+    POST /v1/audio/transcriptions   OpenAI-compatible (whole-file).
     WS   /v1/audio/stream           Live PCM-in / text-deltas-out streaming.
-                                    Send {"type": "config", "language": "es-US"}
-                                    before audio to pin a language.
     GET  /v1/models                 Model listing.
     GET  /health                    Liveness/readiness.
 
 Usage:
-    export PYTORCH_ENABLE_MPS_FALLBACK=1
-    python server.py [--host 0.0.0.0] [--port 8000]
+    STT_MODEL=egyptalk python server.py [--host 0.0.0.0] [--port 8000]
 """
 
 import argparse
@@ -45,6 +49,17 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 logger = logging.getLogger("stt-server")
 logging.basicConfig(level=logging.INFO)
 
+# ── Multi-model support (added) ────────────────────────────────────────────
+# STT_MODEL selects which backend to load at startup.
+#   "nemotron"  — original streaming RNNT (default, fully backward-compatible)
+#   "egyptalk"  — EgypTalk-ASR-v2 Egyptian dialect model
+STT_MODEL_KEY = os.environ.get("STT_MODEL", "nemotron").lower().strip()
+
+# ModelManager handles load / unload / inference for both models.
+from model_manager import ModelManager  # noqa: E402 — after os.environ setup
+_model_manager = ModelManager()
+# ── End multi-model addition ───────────────────────────────────────────────
+
 MODEL_NAME = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 MODEL_ID = "nemotron-3.5-asr-streaming-0.6b"
 TARGET_SAMPLE_RATE = 16000
@@ -58,6 +73,8 @@ RECYCLE_MIN_CHARS = int(os.environ.get("STT_RECYCLE_MIN_CHARS", "50"))
 RECYCLE_HARD_CHARS = int(os.environ.get("STT_RECYCLE_HARD_CHARS", "120"))
 BACKLOG_RECYCLE_FRAMES = int(os.environ.get("STT_BACKLOG_RECYCLE_FRAMES", "25"))
 
+# Keep the original global so existing code paths compile without changes.
+# Populated by load_model() below.
 asr_model = None
 
 
@@ -123,34 +140,35 @@ def apply_target_lang(model, target_lang: str) -> str:
 
 
 def load_model():
+    """
+    Load the ASR model selected by STT_MODEL env var.
+
+    CHANGED (multi-model): delegates to _model_manager instead of loading
+    nemotron directly.  If STT_MODEL=nemotron the original att_context_size
+    and target_lang setup still runs after loading.
+    The global `asr_model` is kept in sync for backward-compat with all
+    code paths that reference it (StreamingASR, direct_transcribe, etc.).
+    """
     global asr_model
-    logger.info("Loading model %s ...", MODEL_NAME)
-    import nemo.collections.asr as nemo_asr
+    logger.info("[multi-model] STT_MODEL=%s — loading via ModelManager …", STT_MODEL_KEY)
 
-    asr_model = nemo_asr.models.ASRModel.from_pretrained(MODEL_NAME)
-    asr_model.eval()
+    # ModelManager loads from local .nemo files.
+    _model_manager.load_model(STT_MODEL_KEY)
 
-    try:
-        asr_model.encoder.set_default_att_context_size(_parse_att_context(ATT_CONTEXT_SIZE))
-        logger.info("att_context_size = %s", ATT_CONTEXT_SIZE)
-    except Exception as e:
-        logger.warning("Could not set att_context_size=%s (%s)", ATT_CONTEXT_SIZE, e)
-    apply_target_lang(asr_model, DEFAULT_TARGET_LANG)
-    logger.info("default target_lang = %s", DEFAULT_TARGET_LANG)
+    # Sync the original global so streaming/direct paths work unmodified.
+    asr_model = _model_manager.model
 
-    if torch.cuda.is_available():
-        asr_model = asr_model.cuda()
-        logger.info("Model on CUDA")
-    elif torch.backends.mps.is_available():
+    # Nemotron-specific post-load setup (unchanged from original).
+    if _model_manager.is_nemotron:
         try:
-            asr_model = asr_model.to("mps")
-            logger.info("Model on MPS")
-        except Exception:
-            logger.info("MPS failed, using CPU")
-    else:
-        logger.info("Model on CPU")
+            asr_model.encoder.set_default_att_context_size(_parse_att_context(ATT_CONTEXT_SIZE))
+            logger.info("att_context_size = %s", ATT_CONTEXT_SIZE)
+        except Exception as e:
+            logger.warning("Could not set att_context_size=%s (%s)", ATT_CONTEXT_SIZE, e)
+        apply_target_lang(asr_model, DEFAULT_TARGET_LANG)
+        logger.info("default target_lang = %s", DEFAULT_TARGET_LANG)
 
-    logger.info("Model loaded successfully")
+    logger.info("Model loaded successfully on %s", _model_manager.device)
 
 
 @asynccontextmanager
@@ -558,12 +576,23 @@ async def stream_endpoint(ws: WebSocket):
     frames into a bounded queue; the worker drains the queue and runs the
     model. That keeps the WebSocket reader loop responsive (so server-side
     pings keep flowing) even when inference falls behind realtime.
+
+    CHANGED (multi-model): EgypTalk does not implement conformer_stream_step.
+    When STT_MODEL=egyptalk this endpoint uses pseudo-streaming: audio is
+    accumulated and transcribed in one shot on every "flush" message.
+    The wire protocol to the client is unchanged.
     """
     await ws.accept()
     if asr_model is None:
         await ws.send_text(json.dumps({"type": "error", "message": "model not loaded"}))
         await ws.close(code=1011)
         return
+
+    # ── EgypTalk pseudo-streaming path (added) ───────────────────────────
+    if _model_manager.is_egyptalk:
+        await _stream_endpoint_egyptalk(ws)
+        return
+    # ── End EgypTalk branch — Nemotron continues below (unchanged) ───────
 
     streamer = StreamingASR(asr_model)
     queue: asyncio.Queue = asyncio.Queue()
@@ -683,6 +712,97 @@ async def stream_endpoint(ws: WebSocket):
             closed.set()
 
 
+async def _stream_endpoint_egyptalk(ws: WebSocket) -> None:
+    """
+    Pseudo-streaming WebSocket handler for EgypTalk-ASR-v2.
+
+    EgypTalk is a non-streaming model (no conformer_stream_step).
+    Strategy: accumulate all incoming PCM in a buffer; on each
+    "flush" control message run a full transcribe() pass and emit
+    a "final" event.  Interim "delta" events are emitted every
+    ~0.5 s of buffered audio so the frontend does not time out.
+
+    Wire protocol to the client is identical to the Nemotron path.
+    Added as part of multi-model support — does not touch Nemotron logic.
+    """
+    CHUNK_EMIT_SAMPLES = 16000 * 2  # emit interim every ~2 s of audio
+    audio_buf: list[np.ndarray] = []
+    total_samples = 0
+    last_emit_samples = 0
+
+    await ws.send_text(json.dumps({"type": "ready"}))
+
+    try:
+        while True:
+            msg = await ws.receive()
+            mtype = msg.get("type", "")
+            if mtype == "websocket.disconnect":
+                break
+
+            data_bytes = msg.get("bytes")
+            if data_bytes:
+                pcm_int16 = np.frombuffer(data_bytes, dtype=np.int16)
+                pcm_f32 = pcm_int16.astype(np.float32) / 32768.0
+                audio_buf.append(pcm_f32)
+                total_samples += len(pcm_f32)
+
+                # Emit an interim delta roughly every CHUNK_EMIT_SAMPLES.
+                if total_samples - last_emit_samples >= CHUNK_EMIT_SAMPLES and audio_buf:
+                    audio_so_far = np.concatenate(audio_buf)
+                    try:
+                        interim = await asyncio.to_thread(
+                            _model_manager.transcribe, audio_so_far
+                        )
+                    except Exception:
+                        interim = ""
+                    if interim:
+                        await ws.send_text(json.dumps({
+                            "type": "delta",
+                            "text": interim,
+                        }))
+                    last_emit_samples = total_samples
+                continue
+
+            data_text = msg.get("text")
+            if data_text:
+                try:
+                    ctrl = json.loads(data_text)
+                except Exception:
+                    continue
+                t = ctrl.get("type")
+                if t == "flush" and audio_buf:
+                    audio_all = np.concatenate(audio_buf)
+                    try:
+                        final_text = await asyncio.to_thread(
+                            _model_manager.transcribe, audio_all
+                        )
+                    except Exception as e:
+                        await ws.send_text(json.dumps({
+                            "type": "error",
+                            "message": str(e),
+                        }))
+                        continue
+                    audio_buf.clear()
+                    total_samples = 0
+                    last_emit_samples = 0
+                    await ws.send_text(json.dumps({
+                        "type": "final",
+                        "text": final_text,
+                    }))
+                elif t == "reset":
+                    audio_buf.clear()
+                    total_samples = 0
+                    last_emit_samples = 0
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.exception("EgypTalk stream error")
+        try:
+            await ws.send_text(json.dumps({"type": "error", "message": str(e)}))
+        except Exception:
+            pass
+
+
 @app.post("/v1/audio/transcriptions")
 async def transcribe(
     file: UploadFile = File(...),
@@ -698,8 +818,6 @@ async def transcribe(
 
     is_stream = stream is not None and stream.lower() in ("true", "1", "yes")
 
-    resolved_lang = apply_target_lang(asr_model, language or DEFAULT_TARGET_LANG)
-
     audio_bytes = await file.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Empty audio file")
@@ -708,6 +826,43 @@ async def transcribe(
         audio = load_audio(audio_bytes, file.filename or "audio.wav")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to process audio: {e}")
+
+    # ── Multi-model dispatch (added) ─────────────────────────────────────
+    # EgypTalk does not have streaming_cfg / conformer_stream_step, so the
+    # streaming SSE path is replaced with a single-shot transcribe() call
+    # wrapped in a minimal SSE envelope so the client API stays identical.
+    if _model_manager.is_egyptalk:
+        try:
+            text = await asyncio.to_thread(_model_manager.transcribe, audio)
+        except Exception as e:
+            logger.exception("EgypTalk transcription failed")
+            raise HTTPException(status_code=500, detail=f"Transcription failed: {e}")
+
+        if is_stream:
+            # Pseudo-streaming: emit a single done event so clients that
+            # expect SSE still receive a valid stream.
+            async def _pseudo_sse():
+                import json as _json
+                yield f"data: {_json.dumps({'type': 'transcript.text.delta', 'delta': text})}\n\n"
+                yield f"data: {_json.dumps({'type': 'transcript.text.done', 'text': text})}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(
+                _pseudo_sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        if response_format == "text":
+            return JSONResponse(content=text, media_type="text/plain")
+        elif response_format == "verbose_json":
+            return JSONResponse(content={"text": text, "task": "transcribe",
+                                         "language": "ar-EG", "duration": None})
+        else:
+            return JSONResponse(content={"text": text})
+    # ── End multi-model dispatch ─────────────────────────────────────────
+
+    # Original Nemotron path — unchanged.
+    resolved_lang = apply_target_lang(asr_model, language or DEFAULT_TARGET_LANG)
 
     if is_stream:
         return StreamingResponse(
@@ -737,14 +892,16 @@ async def transcribe(
 
 @app.get("/v1/models")
 async def list_models():
+    # CHANGED (multi-model): report the currently active model.
+    active_id = _model_manager.current_model_name or MODEL_ID
     return JSONResponse(content={
         "object": "list",
         "data": [
             {
-                "id": MODEL_ID,
+                "id": active_id,
                 "object": "model",
                 "created": int(time.time()),
-                "owned_by": "nvidia",
+                "owned_by": "nvidia" if _model_manager.is_nemotron else "namaa-space",
             }
         ],
     })
@@ -752,7 +909,13 @@ async def list_models():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model_loaded": asr_model is not None}
+    # CHANGED (multi-model): include active model name in health response.
+    return {
+        "status": "ok",
+        "model_loaded": asr_model is not None,
+        "model_name": _model_manager.current_model_name,
+        "stt_model_key": STT_MODEL_KEY,
+    }
 
 
 if __name__ == "__main__":

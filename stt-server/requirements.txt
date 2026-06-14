@@ -5,3 +5,4 @@ soundfile
 numpy
 torch
 torchaudio
+# nemo[asr] is required for both models (install separately via pip install nemo_toolkit[asr])
