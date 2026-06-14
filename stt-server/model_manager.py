@@ -42,8 +42,13 @@ EGYPTALK_MODEL_NAME = "EgypTalk-ASR-v2"
 NEMOTRON_MODEL_NAME = "nemotron-3.5-asr-streaming-0.6b"
 
 MODEL_PATHS: dict[str, Path] = {
-    "egyptalk": MODELS_ROOT / "egyptalk" / "model.nemo",
-    "nemotron": MODELS_ROOT / "nemotron" / "model.nemo",
+    "egyptalk": MODELS_ROOT / "egyptalk" / "asr-egyptian-nemo-v2.0.nemo",
+    "nemotron": MODELS_ROOT / "nemotron" / "nemotron-3.5-asr-streaming-0.6b.nemo",
+}
+
+HF_MODELS: dict[str, dict[str, str]] = {
+    "egyptalk": {"repo_id": "NAMAA-Space/EgypTalk-ASR-v2", "filename": "asr-egyptian-nemo-v2.0.nemo"},
+    "nemotron": {"repo_id": "nvidia/nemotron-3.5-asr-streaming-0.6b", "filename": "nemotron-3.5-asr-streaming-0.6b.nemo"},
 }
 
 # Human-readable names reported in logs / health endpoint.
@@ -160,13 +165,32 @@ class ModelManager:
             gc.collect()
             _release_gpu_memory()
 
-        # ── Verify .nemo file exists ─────────────────────────────────────
+        # ── Verify .nemo file exists or Download ─────────────────────────────────────
         nemo_path = MODEL_PATHS[model_key]
         if not nemo_path.exists():
-            raise FileNotFoundError(
-                f"[ModelManager] Model file not found: {nemo_path}\n"
-                f"  Please place the .nemo file at: {nemo_path}"
-            )
+            logger.info("[ModelManager] Model file not found at %s. Attempting to download from HuggingFace...", nemo_path)
+            try:
+                from huggingface_hub import hf_hub_download
+                hf_info = HF_MODELS[model_key]
+                # Download to the specified folder
+                nemo_path.parent.mkdir(parents=True, exist_ok=True)
+                downloaded_path = hf_hub_download(
+                    repo_id=hf_info["repo_id"],
+                    filename=hf_info["filename"],
+                    local_dir=str(nemo_path.parent),
+                    local_dir_use_symlinks=False
+                )
+                logger.info("[ModelManager] Successfully downloaded model to %s", downloaded_path)
+            except ImportError:
+                raise ImportError(
+                    f"[ModelManager] huggingface_hub is required to download models automatically.\n"
+                    f"Please install it using 'pip install huggingface_hub' or manually place the .nemo file at: {nemo_path}"
+                )
+            except Exception as e:
+                raise RuntimeError(
+                    f"[ModelManager] Failed to download model: {e}\n"
+                    f"Please place the .nemo file manually at: {nemo_path}"
+                )
 
         # ── Load from local .nemo ────────────────────────────────────────
         logger.info(

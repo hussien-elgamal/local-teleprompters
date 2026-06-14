@@ -47,13 +47,8 @@ def check_model(model_key: str) -> bool:
 
     print(f"\n{BOLD}── Checking: {display} ──{RESET}")
 
-    # ── 1. File existence ───────────────────────────────────────────────
-    print(f"  {INFO} Looking for: {nemo_path}")
-    if not nemo_path.exists():
-        print(f"  {FAIL} File NOT found: {nemo_path}")
-        print(f"       Please place the model at: {nemo_path}")
-        return False
-    print(f"  {OK} File found ({nemo_path.stat().st_size / 1e6:.1f} MB)")
+    # ── 1. File existence (Handled by ModelManager) ───────────────────────────────────────────────
+    print(f"  {INFO} Looking for: {nemo_path} (Will attempt download if missing)")
 
     # ── 2. Load model ──────────────────────────────────────────────────
     print(f"  {INFO} Loading model …")
